@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "musical-reed-query"
+version = "0.1.0"
+description = "Multilingual woodwind reed strength query rewriting, cut normalization, discontinued lot blocking, and timbre calibration engine"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+musical-reed-query = "musical_reed_query.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

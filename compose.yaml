@@ -1,0 +1,17 @@
+services:
+  musical-reed-query:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: musical-reed-query-5703
+    ports:
+      - "${PORT:-18603}:8000"
+    environment:
+      PYTHONPATH: /app/src
+      REED_STATE_DIR: /tmp/musical_reed_query_state
+      REED_CONFIG_PATH: /app/configs/reed_policy.json
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3

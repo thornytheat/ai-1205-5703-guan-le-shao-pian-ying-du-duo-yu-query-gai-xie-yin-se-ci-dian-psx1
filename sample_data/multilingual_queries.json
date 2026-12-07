@@ -1,0 +1,58 @@
+{
+  "queries": [
+    {
+      "query_id": "Q-FR-01",
+      "language": "fr",
+      "raw_text": "Anche Vandoren V12 force 3½ clarinette Sib bec moyen 🎶",
+      "mouthpiece_tip_mm": 1.12,
+      "mouthpiece_facing": "medium",
+      "target_timbre": "dark_warm",
+      "requested_lot": "LOT-V12-2026Q2"
+    },
+    {
+      "query_id": "Q-DE-02",
+      "language": "de",
+      "raw_text": "Blatt Vandoren Traditional Sta\u0308rke ３．５ Es-Klarinette/B-Klarinette LOT-VR-2021Q4",
+      "mouthpiece_tip_mm": 1.09,
+      "mouthpiece_facing": "medium",
+      "target_timbre": "symphonic_centered",
+      "requested_lot": "LOT-VR-2021Q4"
+    },
+    {
+      "query_id": "Q-ZH-03",
+      "language": "zh",
+      "raw_text": "降B调单簧管哨片 弯德林银盒3号半 🎷",
+      "mouthpiece_tip_mm": 1.10,
+      "mouthpiece_facing": "medium",
+      "target_timbre": "dark_warm",
+      "requested_lot": "LOT-V12-2026Q2"
+    },
+    {
+      "query_id": "Q-EN-04",
+      "language": "en",
+      "raw_text": "Rico Royal 2.5 alto sax bright jazz mouthpiece LOT-RR-2022Q1",
+      "mouthpiece_tip_mm": 1.90,
+      "mouthpiece_facing": "medium",
+      "target_timbre": "bright_projecting",
+      "requested_lot": "LOT-RR-2022Q1"
+    },
+    {
+      "query_id": "Q-MIX-05",
+      "language": "mixed",
+      "raw_text": "D'Addario Reserve Classic ３½ Bb Clarinet cafe\u0301 concert hall",
+      "mouthpiece_tip_mm": 1.08,
+      "mouthpiece_facing": "medium",
+      "target_timbre": "dark_warm",
+      "requested_lot": "LOT-DRC-2026Q1"
+    },
+    {
+      "query_id": "Q-OOD-06",
+      "language": "en",
+      "raw_text": "Vincent Bach 3C silver trumpet mouthpiece cup depth",
+      "mouthpiece_tip_mm": 1.15,
+      "mouthpiece_facing": "medium",
+      "target_timbre": "bright_projecting",
+      "requested_lot": ""
+    }
+  ]
+}

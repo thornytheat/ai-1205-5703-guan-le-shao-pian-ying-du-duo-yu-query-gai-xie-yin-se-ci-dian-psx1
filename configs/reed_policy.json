@@ -1,0 +1,18 @@
+{
+  "edition_id": "reed-lexicon-2026.01",
+  "version_num": 1,
+  "beam_width": 4,
+  "max_rewrite_hops": 3,
+  "length_penalty_alpha": 0.65,
+  "no_repeat_ngram_size": 2,
+  "max_stiffness_step": 0.45,
+  "max_total_stiffness_drift": 0.38,
+  "temperature": 1.35,
+  "ood_energy_threshold": -1.45,
+  "ood_distance_threshold": 3.2,
+  "default_cut_compatibility": {
+    "filed": ["filed", "hybrid"],
+    "unfiled": ["unfiled", "hybrid"],
+    "hybrid": ["filed", "unfiled", "hybrid"]
+  }
+}

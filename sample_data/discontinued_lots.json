@@ -1,0 +1,74 @@
+{
+  "lots": [
+    {
+      "lot_code": "LOT-VR-2021Q4",
+      "brand": "vandoren",
+      "cut": "traditional",
+      "instrument": "bb_clarinet",
+      "sku_id": "VAN-TRAD-BBC-3.5",
+      "disposition": "BLOCKED_RECALL",
+      "reason": "Harvest moisture-warp recall on 2021 Q4 French Var cane lot",
+      "replacement_sku": "VAN-TRAD-BBC-3.5",
+      "replacement_lot": "LOT-VT-2026Q2",
+      "valid_from": "2022-03-01T00:00:00Z",
+      "valid_until": "2030-01-01T00:00:00Z",
+      "priority": 100
+    },
+    {
+      "lot_code": "LOT-RR-2022Q1",
+      "brand": "rico",
+      "cut": "royal",
+      "instrument": "alto_sax",
+      "sku_id": "RIC-ROY-ASX-2.5",
+      "disposition": "DISCONTINUED_NO_REWRITE",
+      "reason": "Legacy Rico Royal pre-D'Addario packaging batch phased out",
+      "replacement_sku": "RIC-ROY-ASX-2.5",
+      "replacement_lot": "LOT-RR-2026Q1",
+      "valid_from": "2024-01-01T08:00:00+08:00",
+      "valid_until": "2028-01-01T00:00:00Z",
+      "priority": 80
+    },
+    {
+      "lot_code": "LOT-GZ-2020Q3",
+      "brand": "gonzalez",
+      "cut": "fof",
+      "instrument": "bb_clarinet",
+      "sku_id": "GON-FOF-BBC-3.25",
+      "disposition": "SUBSTITUTE_REQUIRED",
+      "reason": "Discontinued Mendoza 2020 Q3 blank taper profile",
+      "replacement_sku": "GON-FOF-BBC-3.25",
+      "replacement_lot": "LOT-GF-2026Q1",
+      "valid_from": "2023-06-15T00:00:00-05:00",
+      "valid_until": "2027-06-15T05:00:00Z",
+      "priority": 90
+    },
+    {
+      "lot_code": "LOT-VT-LEGACY",
+      "brand": "vandoren",
+      "cut": "traditional",
+      "instrument": "bb_clarinet",
+      "sku_id": "VAN-TRAD-BBC-3.0",
+      "disposition": "SUBSTITUTE_REQUIRED",
+      "reason": "Old 10-pack foil-free batch replaced by flow-pack humidity shield",
+      "replacement_sku": "VAN-TRAD-BBC-3.0",
+      "replacement_lot": "LOT-VT-2026Q1",
+      "valid_from": "2020-01-01T00:00:00Z",
+      "valid_until": "2025-12-31T23:59:59Z",
+      "priority": 70
+    },
+    {
+      "lot_code": "LOT-VT-LEGACY",
+      "brand": "vandoren",
+      "cut": "traditional",
+      "instrument": "bb_clarinet",
+      "sku_id": "VAN-TRAD-BBC-3.0",
+      "disposition": "DISCONTINUED_NO_REWRITE",
+      "reason": "Hard cutoff after flow-pack transition completed",
+      "replacement_sku": "VAN-V12-BBC-3.0",
+      "replacement_lot": "LOT-V12-2026Q1",
+      "valid_from": "2025-12-31T23:59:59Z",
+      "valid_until": "2029-12-31T00:00:00Z",
+      "priority": 95
+    }
+  ]
+}
