@@ -9,8 +9,10 @@
 | `mouthpiece_syngraph` | `(brand, cut, instrument, stiffness_index, mouthpiece_tip_mm)` + 图边集 `RewriteEdge` | `RewriteGraphResult`（含 `RewriteCandidate` 列表、`CycleDiagnostic`、`pruned_mismatch_count`） | 环图返回 `CYCLE_REJECTED` 与 `ERR_SYNONYM_CYCLE`；有效跨牌改写受 `max_stiffness_step`、`max_total_stiffness_drift` 与 `cut_style` 转移掩码约束 |
 | `discontinued_lot_gate` | `(lot_code, sku_id, evaluated_at)` | `LotBlockDecision`（停产旧批次阻断单：`blocked`、`disposition`、`matched_window`、`overlap_detected`） | 所有时刻归一化为 UTC，严格执行半开区间 `[valid_from, valid_until)`，区间重叠标注 `OVERLAP_CONFLICT` |
 | `timbre_logit_scorer` | `(target_timbre, target_stiffness, candidates, lexical_coverage)` | `TimbreScoreResult`（`calibrated_prob`、`free_energy`、`is_ood`、`ood_reason`） | 空候选返回 `EMPTY_CANDIDATES`，自由能或距离越界返回 `OOD_REJECTED` |
-| `reed_dict_publisher` | `(edition_id, payload, expected_version)` 或 `rollback_edition(expected_version)` | `EditionDeployOutcome`（含 `invalidated_caches` 计数） | 版本号不匹配抛出 `ERR_STALE_VERSION_CONFLICT`（HTTP 409），含环词典抛出 `ERR_SYNONYM_CYCLE`（HTTP 422） |
-| `reed_rewrite_ledger` | `RewriteLedgerRecord` / `EditionTransitionEvent` | `LedgerVerificationReport` 与审计序列 | 每条记录绑定 `prev_hash` 与 `entry_hash`（SHA-256），支持全链篡改检测与原子 JSON 快照导出 |
+| `reed_dict_publisher` | `(edition_id, payload, expected_version)` 或 `rollback_edition(expected_version)` | `EditionDeployOutcome`（含 `invalidated_caches` 计数） | 版本号不匹配抛出 `ERR_STALE_VERSION_CONFLICT`（HTTP 409），含环词典抛出 `ERR_SYNONYM_CYCLE`（HTTP 422）；切版与 `audit_intents` 发件箱同事务提交 |
+| `reed_rewrite_ledger` | `RewriteLedgerRecord` / `EditionTransitionEvent` / 治理与批查事件 | `LedgerVerificationReport` 与审计序列 | 每条记录绑定 `prev_hash` 与 `entry_hash`（SHA-256），支持全链篡改检测、`idempotency_key` 幂等重投与原子 JSON 快照导出 |
+| `calibration_governance` | 在线微调提案（温度或 `logits_batch/labels` + 证据）+ 当前 `LexiconEditionRecord` + `GovernanceConfig` | `CalibrationAdjudication`（`INDEPENDENT_ACTIVATION` / `BUNDLED_RELEASE` / `REJECTED`）与持久化 `CalibrationVersion` | 基线版次不匹配 `CAL_BASE_EDITION_MISMATCH`、温度越界/漂移 `CAL_TEMPERATURE_OUT_OF_BOUNDS`/`CAL_TEMPERATURE_DRIFT_EXCEEDED`、ECE/NLL 证据不达标 `CAL_ECE_GATE_FAILED`/`CAL_NLL_GATE_FAILED`、开关关闭或样本不足转 `BUNDLED_RELEASE` |
+| `pipeline` 回执与批查 | `run_query(...)` / `run_batch_inspection(queries, batch_id, progress_hook)` / `submit_online_calibration(...)` / `recover_audit_writes()` / `replay_historical_query(...)` | 每条结果含 `version_basis` 与 `receipt`（词典+校准双版次）；批回执含 `consistency`；回放报告含 `block_conclusion_reproduced` | 批内全部结果钉扎同一 `(edition, calibration)` 五元组；恢复后哈希链有效且切版可查；历史版次回放复现当时阻断结论；未知 `query_id/edition_id` 抛 `ERR_QUERY_RECORD_NOT_FOUND`/`ERR_HISTORICAL_EDITION_NOT_FOUND`（HTTP 404） |
 
 ## 2. 核心数学公式与数值容限
 
@@ -39,3 +41,7 @@
 | `BLOCKED_RECALL` / `DISCONTINUED_NO_REWRITE` | 批号处于 UTC 半开召回/停产窗口 | 生成停产旧批次阻断单并剔除不合规候选 |
 | `OVERLAP_CONFLICT` | 同批号同 SKU 存在重叠有效时间窗 | 保留高优先级规则并在诊断信息中显式标记冲突 |
 | `OOD_REJECTED` | 自由能超阈或非木管乐器查询 | 阻断高置信误放行，返回空推荐列表与拒识理由 |
+| `CAL_BASE_EDITION_MISMATCH` / `CAL_TEMPERATURE_*` / `CAL_ECE_GATE_FAILED` | 在线微调提案的词典基线与当前 active 版次（id+config_hash）不一致，或温度越界/相对捆绑温度漂移超限，或 ECE/NLL 证据不达标 | 系统裁决 `REJECTED`，校准不生效，回执继续使用原 `BUNDLED`/现行校准版次 |
+| `CAL_GOVERNANCE_INDEPENDENT_DISABLED` / `CAL_INSUFFICIENT_VALIDATION_SAMPLES` | 治理开关关闭或验证样本数低于 `min_validation_samples` | 提案留存 `STAGED`，裁决 `BUNDLED_RELEASE`，只能随下次词典发版生效 |
+| `ERR_QUERY_RECORD_NOT_FOUND` / `ERR_HISTORICAL_EDITION_NOT_FOUND` | 历史复查的 `query_id` 不在账本，或其绑定的词典版次未持久化 | 返回 HTTP 404 与可定位 details，不静默回退到当前版次 |
+| `AUDIT_WRITE_INTERRUPTED`（`recovered=true`） | 词典切版已提交但 `EDITION_TRANSITION` 审计写入中断 | 恢复时经 `audit_intents` 重投或对账追加修复条目，仍接入同一哈希链，恢复后可按版次查到该变更 |

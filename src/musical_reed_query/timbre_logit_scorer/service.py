@@ -31,14 +31,57 @@ class TimbreLogitScorerService:
         temperature: float = 1.35,
         ood_energy_threshold: float = -1.45,
         ood_distance_threshold: float = 3.2,
+        calibration_id: str = "bundled-default",
+        calibration_hash: str = "default",
+        calibration_source: str = "BUNDLED",
     ) -> None:
         self._edition_id = edition_id
         self._config_hash = config_hash
         self._temperature = temperature
         self._ood_energy_threshold = ood_energy_threshold
         self._ood_distance_threshold = ood_distance_threshold
-        self._cache: dict[tuple[str, str, str], TimbreScoreResult] = {}
+        self._calibration_id = calibration_id
+        self._calibration_hash = calibration_hash
+        self._calibration_source = calibration_source
+        self._cache: dict[tuple[str, str, str, str, str], TimbreScoreResult] = {}
         self._invalidation_count = 0
+
+    def apply_calibration(
+        self,
+        *,
+        calibration_id: str,
+        calibration_hash: str,
+        calibration_source: str = "ONLINE_FINETUNE",
+        temperature: float | None = None,
+        ood_energy_threshold: float | None = None,
+        ood_distance_threshold: float | None = None,
+    ) -> int:
+        """Bind an explicit calibration version (bundled or adjudicated online fine-tune).
+
+        Clears the score cache because probabilities depend on the calibration parameters;
+        the dictionary axis ``(edition_id, config_hash)`` is intentionally left untouched so
+        a standalone calibration activation never mutates the pinned dictionary edition.
+        """
+        cleared = len(self._cache)
+        self._cache.clear()
+        self._calibration_id = str(calibration_id)
+        self._calibration_hash = str(calibration_hash)
+        self._calibration_source = str(calibration_source)
+        if temperature is not None:
+            self._temperature = float(temperature)
+        if ood_energy_threshold is not None:
+            self._ood_energy_threshold = float(ood_energy_threshold)
+        if ood_distance_threshold is not None:
+            self._ood_distance_threshold = float(ood_distance_threshold)
+        return cleared
+
+    def calibration_identity(self) -> dict[str, str]:
+        """Return the calibration version currently bound to this scorer."""
+        return {
+            "calibration_id": self._calibration_id,
+            "calibration_hash": self._calibration_hash,
+            "calibration_source": self._calibration_source,
+        }
 
     def invalidate_edition(
         self,
@@ -54,6 +97,11 @@ class TimbreLogitScorerService:
         self._cache.clear()
         self._edition_id = edition_id
         self._config_hash = config_hash
+        # A dictionary switch always falls back to the calibration bundled with the new edition;
+        # the governance layer re-applies the concrete bundled CalibrationVersion immediately after.
+        self._calibration_id = f"BUNDLED:{edition_id}"
+        self._calibration_hash = config_hash
+        self._calibration_source = "BUNDLED"
         if temperature is not None:
             self._temperature = temperature
         if ood_energy_threshold is not None:
@@ -96,11 +144,20 @@ class TimbreLogitScorerService:
                 is_ood=True,
                 ood_reason="No reed candidates available",
                 ranked_candidates=(),
+                calibration_id=self._calibration_id,
+                calibration_hash=self._calibration_hash,
+                calibration_source=self._calibration_source,
             )
 
         cand_sig = "|".join(str(c["sku_id"]) for c in candidates)
         cache_sig = f"{target_timbre}:{target_stiffness:.3f}:{lexical_coverage:.2f}:{cand_sig}"
-        cache_key = (self._edition_id, self._config_hash, cache_sig)
+        cache_key = (
+            self._edition_id,
+            self._config_hash,
+            self._calibration_id,
+            self._calibration_hash,
+            cache_sig,
+        )
         if cache_key in self._cache:
             cached = self._cache[cache_key]
             return TimbreScoreResult(
@@ -116,6 +173,9 @@ class TimbreLogitScorerService:
                 ranked_candidates=cached.ranked_candidates,
                 cache_hit=True,
                 diagnostics=cached.diagnostics,
+                calibration_id=cached.calibration_id,
+                calibration_hash=cached.calibration_hash,
+                calibration_source=cached.calibration_source,
             )
 
         query_vec = tuple(feature_vector) if feature_vector is not None else TIMBRE_ARCHETYPES.get(
@@ -178,6 +238,9 @@ class TimbreLogitScorerService:
             ranked_candidates=tuple(scored_items),
             cache_hit=False,
             diagnostics=tuple(ood_reasons),
+            calibration_id=self._calibration_id,
+            calibration_hash=self._calibration_hash,
+            calibration_source=self._calibration_source,
         )
         self._cache[cache_key] = result
         return result
@@ -186,6 +249,9 @@ class TimbreLogitScorerService:
         return {
             "edition_id": self._edition_id,
             "config_hash": self._config_hash,
+            "calibration_id": self._calibration_id,
+            "calibration_hash": self._calibration_hash,
+            "calibration_source": self._calibration_source,
             "temperature": self._temperature,
             "cache_entries": len(self._cache),
             "invalidation_count": self._invalidation_count,

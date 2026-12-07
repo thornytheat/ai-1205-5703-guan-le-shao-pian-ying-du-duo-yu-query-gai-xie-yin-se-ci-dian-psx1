@@ -18,6 +18,16 @@ from .contracts import (
 )
 
 
+def deploy_intent_key(version_num: int, edition_id: str) -> str:
+    """Stable outbox key for a dictionary deploy transition."""
+    return f"TRANSITION:DEPLOY:v{int(version_num)}:{edition_id}"
+
+
+def rollback_intent_key(current_version: int, target_version: int) -> str:
+    """Stable outbox key for a dictionary rollback transition."""
+    return f"TRANSITION:ROLLBACK:v{int(current_version)}->v{int(target_version)}"
+
+
 class SqliteLexiconWalStore:
     """Manages versioned reed lexicon editions with strict expected_version CAS in SQLite WAL."""
 
@@ -51,6 +61,114 @@ class SqliteLexiconWalStore:
                     updated_at_utc TEXT NOT NULL
                 )
                 """
+            )
+            # Transactional outbox: a switch commit and its audit intent are written in the
+            # same SQLite transaction, so an interrupted audit write can always be recovered.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS audit_intents (
+                    intent_key TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    edition_id TEXT NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    version_num INTEGER NOT NULL,
+                    event_payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    created_at_utc TEXT NOT NULL,
+                    sent_at_utc TEXT
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_intents_status ON audit_intents(status, intent_key)"
+            )
+        finally:
+            conn.close()
+
+    def get_edition_by_id(self, edition_id: str) -> LexiconEditionRecord | None:
+        """Fetch a stored edition by its stable edition identifier (historical replay)."""
+        conn = open_wal_connection(self._db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM lexicon_editions WHERE edition_id = ?",
+                (edition_id,),
+            ).fetchone()
+            return self._row_to_record(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def get_edition_by_version(self, version_num: int) -> LexiconEditionRecord | None:
+        """Fetch a stored edition by its monotonic version number (historical replay)."""
+        conn = open_wal_connection(self._db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM lexicon_editions WHERE version_num = ?",
+                (int(version_num),),
+            ).fetchone()
+            return self._row_to_record(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_pending_intents(self) -> list[dict[str, Any]]:
+        """List undelivered audit intents in commit order."""
+        conn = open_wal_connection(self._db_path)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM audit_intents WHERE status = 'PENDING' ORDER BY rowid ASC"
+            ).fetchall()
+            return [
+                {
+                    "intent_key": str(r["intent_key"]),
+                    "kind": str(r["kind"]),
+                    "edition_id": str(r["edition_id"]),
+                    "config_hash": str(r["config_hash"]),
+                    "action": str(r["action"]),
+                    "version_num": int(r["version_num"]),
+                    "event_payload": json.loads(str(r["event_payload_json"])),
+                    "attempts": int(r["attempts"]),
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    def update_intent_event_payload(self, intent_key: str, event_payload: dict[str, Any]) -> None:
+        """Attach the final event payload (e.g. invalidation counts) before delivery."""
+        payload_json = json.dumps(event_payload, sort_keys=True, ensure_ascii=False)
+        conn = open_wal_connection(self._db_path)
+        try:
+            conn.execute(
+                "UPDATE audit_intents SET event_payload_json = ? WHERE intent_key = ?",
+                (payload_json, intent_key),
+            )
+        finally:
+            conn.close()
+
+    def mark_intent_sent(self, intent_key: str) -> None:
+        """Mark an audit intent delivered to the hash-chained ledger."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        conn = open_wal_connection(self._db_path)
+        try:
+            conn.execute(
+                """
+                UPDATE audit_intents
+                SET status = 'SENT', sent_at_utc = ?, attempts = attempts + 1
+                WHERE intent_key = ?
+                """,
+                (now_iso, intent_key),
+            )
+        finally:
+            conn.close()
+
+    def mark_intent_failed(self, intent_key: str) -> None:
+        """Record one failed delivery attempt; the intent stays PENDING for recovery."""
+        conn = open_wal_connection(self._db_path)
+        try:
+            conn.execute(
+                "UPDATE audit_intents SET attempts = attempts + 1 WHERE intent_key = ?",
+                (intent_key,),
             )
         finally:
             conn.close()
@@ -101,6 +219,7 @@ class SqliteLexiconWalStore:
             payload=payload,
             expected_version=0,
             notes=notes,
+            audit_intent_action=None,
         )
 
     def commit_new_edition(
@@ -110,8 +229,15 @@ class SqliteLexiconWalStore:
         payload: dict[str, Any],
         expected_version: int,
         notes: str = "",
+        audit_intent_action: str | None = "DEPLOY",
+        actor: str = "lexicon_admin",
     ) -> LexiconEditionRecord:
-        """Atomically publish a new lexicon edition if expected_version matches active_version."""
+        """Atomically publish a new lexicon edition if expected_version matches active_version.
+
+        When ``audit_intent_action`` is set (``DEPLOY``), an audit outbox intent is inserted
+        in the same transaction as the edition switch so a later audit-write interruption is
+        recoverable.
+        """
         now_iso = datetime.now(timezone.utc).isoformat()
         config_hash = canonical_json_hash(payload)
         payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False)
@@ -187,6 +313,36 @@ class SqliteLexiconWalStore:
                 """,
                 (new_version, edition_id, config_hash, now_iso),
             )
+            if audit_intent_action is not None:
+                intent_key = deploy_intent_key(new_version, edition_id)
+                event_payload = {
+                    "action": audit_intent_action,
+                    "edition_id": edition_id,
+                    "version_num": new_version,
+                    "config_hash": config_hash,
+                    "invalidated_caches": {},
+                    "actor": actor,
+                    "intent_key": intent_key,
+                    "recovered": False,
+                    "recovery_reason": "",
+                }
+                conn.execute(
+                    """
+                    INSERT INTO audit_intents(
+                        intent_key, kind, edition_id, config_hash, action, version_num,
+                        event_payload_json, status, attempts, created_at_utc
+                    ) VALUES (?, 'EDITION_TRANSITION', ?, ?, ?, ?, ?, 'PENDING', 0, ?)
+                    """,
+                    (
+                        intent_key,
+                        edition_id,
+                        config_hash,
+                        audit_intent_action,
+                        new_version,
+                        json.dumps(event_payload, sort_keys=True, ensure_ascii=False),
+                        now_iso,
+                    ),
+                )
             conn.execute("COMMIT;")
             return LexiconEditionRecord(
                 version_num=new_version,
@@ -210,6 +366,7 @@ class SqliteLexiconWalStore:
         *,
         expected_version: int,
         target_version: int | None = None,
+        actor: str = "lexicon_admin",
     ) -> tuple[LexiconEditionRecord, int]:
         """Atomically roll back active pointer to target_version (or previous superseded version)."""
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -275,6 +432,34 @@ class SqliteLexiconWalStore:
                     chosen_ver,
                     str(target_row["edition_id"]),
                     str(target_row["config_hash"]),
+                    now_iso,
+                ),
+            )
+            rollback_key = rollback_intent_key(current_version, chosen_ver)
+            rollback_event = {
+                "action": "ROLLBACK",
+                "edition_id": str(target_row["edition_id"]),
+                "version_num": chosen_ver,
+                "config_hash": str(target_row["config_hash"]),
+                "invalidated_caches": {},
+                "actor": actor,
+                "intent_key": rollback_key,
+                "recovered": False,
+                "recovery_reason": "",
+            }
+            conn.execute(
+                """
+                INSERT INTO audit_intents(
+                    intent_key, kind, edition_id, config_hash, action, version_num,
+                    event_payload_json, status, attempts, created_at_utc
+                ) VALUES (?, 'EDITION_TRANSITION', ?, ?, 'ROLLBACK', ?, ?, 'PENDING', 0, ?)
+                """,
+                (
+                    rollback_key,
+                    str(target_row["edition_id"]),
+                    str(target_row["config_hash"]),
+                    chosen_ver,
+                    json.dumps(rollback_event, sort_keys=True, ensure_ascii=False),
                     now_iso,
                 ),
             )

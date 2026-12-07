@@ -71,12 +71,19 @@ class TimbreScoreResult:
     ranked_candidates: tuple[TimbreCandidateScore, ...]
     cache_hit: bool = False
     diagnostics: tuple[str, ...] = field(default_factory=tuple)
+    calibration_id: str = ""
+    calibration_hash: str = ""
+    calibration_source: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "status": self.status.value,
             "edition_id": self.edition_id,
             "config_hash": self.config_hash,
+            "calibration_id": self.calibration_id,
+            "calibration_version": self.calibration_id,
+            "calibration_hash": self.calibration_hash,
+            "calibration_source": self.calibration_source,
             "temperature": round(self.temperature, 4),
             "free_energy": round(self.free_energy, 6),
             "ood_energy_threshold": round(self.ood_energy_threshold, 4),

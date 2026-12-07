@@ -45,6 +45,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--expected-version", type=int, required=True, help="Expected current version")
     p_rb.add_argument("--target-version", type=int, default=None, help="Target version number")
 
+    p_batch = sub.add_parser("batch", help="Run a version-pinned batch inspection and emit receipts")
+    p_batch.add_argument("--queries", default=None, help="Optional path to queries JSON file")
+    p_batch.add_argument("--batch-id", default=None, help="Explicit batch identifier")
+    p_batch.add_argument("--export-receipt", default=None, help="Optional JSON path for the batch receipt")
+
+    p_cal = sub.add_parser("calibrate", help="Submit an online fine-tune; the system adjudicates independent activation")
+    p_cal.add_argument("--temperature", type=float, default=None, help="Fitted calibration temperature")
+    p_cal.add_argument("--logits-file", default=None, help="JSON file with {logits_batch, labels} for fitting")
+    p_cal.add_argument("--samples", type=int, default=None, help="Validation sample count")
+    p_cal.add_argument("--notes", default="cli_online_finetune", help="Calibration notes")
+    p_cal.add_argument("--calibration-id", default=None, help="Optional explicit calibration version id")
+
+    sub.add_parser("recover-audit", help="Recover interrupted audit writes and reconcile edition transitions")
+
+    p_replay = sub.add_parser("replay", help="Re-check an old inquiry against a historical dictionary edition")
+    p_replay.add_argument("--query-id", default=None, help="Historical query id from the ledger")
+    p_replay.add_argument("--edition-id", default=None, help="Historical dictionary edition id")
+    p_replay.add_argument("--version-num", type=int, default=None, help="Historical dictionary version number")
+    p_replay.add_argument("--lot", default=None, help="Lot code to re-evaluate")
+    p_replay.add_argument("--sku", default="", help="SKU id for the lot rule")
+    p_replay.add_argument("--at", default=None, help="UTC ISO-8601 evaluation timestamp")
+
     p_srv = sub.add_parser("serve", help="Start the ThreadingHTTPServer API")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8000)
@@ -92,6 +114,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_version=args.expected_version,
                 target_version=args.target_version,
             ).to_dict()
+        elif args.command == "batch":
+            out = pipe.run_batch_inspection(
+                queries_path=args.queries,
+                batch_id=args.batch_id,
+                export_path=args.export_receipt,
+            )
+        elif args.command == "calibrate":
+            logits_batch = None
+            labels = None
+            if args.logits_file:
+                with open(args.logits_file, "r", encoding="utf-8") as handle:
+                    fit_data = json.load(handle)
+                logits_batch = fit_data.get("logits_batch")
+                labels = fit_data.get("labels")
+            out = pipe.submit_online_calibration(
+                temperature=args.temperature,
+                logits_batch=logits_batch,
+                labels=labels,
+                sample_count=args.samples,
+                notes=args.notes,
+                calibration_id=args.calibration_id,
+            )
+        elif args.command == "recover-audit":
+            out = pipe.recover_audit_writes()
+        elif args.command == "replay":
+            out = pipe.replay_historical_query(
+                query_id=args.query_id,
+                edition_id=args.edition_id,
+                version_num=args.version_num,
+                lot_code=args.lot,
+                sku_id=args.sku,
+                evaluated_at=args.at,
+            )
         else:
             parser.print_help()
             return 2

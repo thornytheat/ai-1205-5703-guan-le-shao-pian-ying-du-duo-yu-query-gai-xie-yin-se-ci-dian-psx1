@@ -11,12 +11,19 @@ from musical_reed_query.discontinued_lot_gate.contracts import DiscontinuedLotRu
 from musical_reed_query.discontinued_lot_gate.service import DiscontinuedLotGateService
 from musical_reed_query.mouthpiece_syngraph.contracts import CatalogSkuNode, RewriteEdge
 from musical_reed_query.mouthpiece_syngraph.service import MouthpieceSyngraphService
-from musical_reed_query.reed_rewrite_ledger.contracts import EditionTransitionEvent
+from musical_reed_query.reed_rewrite_ledger.contracts import (
+    EditionTransitionEvent,
+    LedgerEntryKind,
+)
 from musical_reed_query.reed_rewrite_ledger.service import ReedRewriteLedgerService
 from musical_reed_query.timbre_logit_scorer.service import TimbreLogitScorerService
 
 from .contracts import EditionDeployOutcome, LexiconEditionRecord
-from .lexicon_wal import SqliteLexiconWalStore
+from .lexicon_wal import (
+    SqliteLexiconWalStore,
+    deploy_intent_key,
+    rollback_intent_key,
+)
 
 
 def _parse_iso_utc(raw: str) -> datetime:
@@ -85,7 +92,13 @@ def _extract_lot_rules(payload: dict[str, Any]) -> tuple[DiscontinuedLotRule, ..
 
 
 class ReedDictPublisherService:
-    """Publishes or rolls back reed lexicon editions and invalidates downstream caches."""
+    """Publishes or rolls back reed lexicon editions and invalidates downstream caches.
+
+    Audit transitions are written through a transactional outbox (``audit_intents``) that is
+    committed together with the edition switch. ``recover_audit_writes`` redelivers any
+    interrupted audit writes and reconciles edition rows that never reached the ledger, so a
+    dictionary switch that took effect remains discoverable after recovery.
+    """
 
     def __init__(
         self,
@@ -102,6 +115,11 @@ class ReedDictPublisherService:
         self._timbre_scorer = timbre_scorer
         self._ledger = ledger
 
+    @property
+    def store(self) -> SqliteLexiconWalStore:
+        """Expose the underlying WAL store for historical lookups and recovery tooling."""
+        return self._store
+
     def active_edition(self) -> LexiconEditionRecord:
         record = self._store.get_active_edition()
         if record is None:
@@ -111,9 +129,17 @@ class ReedDictPublisherService:
     def list_editions(self) -> list[LexiconEditionRecord]:
         return self._store.list_editions()
 
+    def get_edition(self, *, edition_id: str | None = None, version_num: int | None = None) -> LexiconEditionRecord | None:
+        """Resolve a historical edition by id or version number for point-in-time replay."""
+        if edition_id is not None:
+            return self._store.get_edition_by_id(edition_id)
+        if version_num is not None:
+            return self._store.get_edition_by_version(version_num)
+        return None
+
     def seed_initial(self, *, edition_id: str, payload: dict[str, Any], notes: str = "initial_seed") -> LexiconEditionRecord:
         record = self._store.ensure_seeded(edition_id=edition_id, payload=payload, notes=notes)
-        self._propagate(record, action="SEED", record_ledger=False)
+        self._propagate(record, action="SEED", actor="system")
         return record
 
     def deploy_edition(
@@ -144,8 +170,24 @@ class ReedDictPublisherService:
             payload=payload,
             expected_version=expected_version,
             notes=notes,
+            audit_intent_action="DEPLOY",
+            actor=actor,
         )
-        invalidated = self._propagate(record, action="DEPLOY", actor=actor, record_ledger=True)
+        invalidated = self._propagate(record, action="DEPLOY", actor=actor)
+        intent_key = deploy_intent_key(record.version_num, record.edition_id)
+        self._attach_transition_event(
+            intent_key=intent_key,
+            event=EditionTransitionEvent(
+                action="DEPLOY",
+                edition_id=record.edition_id,
+                version_num=record.version_num,
+                config_hash=record.config_hash,
+                invalidated_caches=invalidated,
+                actor=actor,
+                intent_key=intent_key,
+            ),
+        )
+        self._flush_audit_intents()
         return EditionDeployOutcome(
             action="DEPLOY",
             edition=record,
@@ -164,8 +206,23 @@ class ReedDictPublisherService:
         record, prev_ver = self._store.rollback_to_version(
             expected_version=expected_version,
             target_version=target_version,
+            actor=actor,
         )
-        invalidated = self._propagate(record, action="ROLLBACK", actor=actor, record_ledger=True)
+        invalidated = self._propagate(record, action="ROLLBACK", actor=actor)
+        intent_key = rollback_intent_key(prev_ver, record.version_num)
+        self._attach_transition_event(
+            intent_key=intent_key,
+            event=EditionTransitionEvent(
+                action="ROLLBACK",
+                edition_id=record.edition_id,
+                version_num=record.version_num,
+                config_hash=record.config_hash,
+                invalidated_caches=invalidated,
+                actor=actor,
+                intent_key=intent_key,
+            ),
+        )
+        self._flush_audit_intents()
         return EditionDeployOutcome(
             action="ROLLBACK",
             edition=record,
@@ -173,15 +230,127 @@ class ReedDictPublisherService:
             invalidated_caches=invalidated,
         )
 
+    def _attach_transition_event(self, *, intent_key: str, event: EditionTransitionEvent) -> None:
+        """Update the outbox intent with the final event payload (cache counts included)."""
+        payload = event.to_dict()
+        self._store.update_intent_event_payload(intent_key, payload)
+
+    def _event_from_intent(self, intent: dict[str, Any]) -> EditionTransitionEvent:
+        event_payload = intent["event_payload"]
+        return EditionTransitionEvent(
+            action=str(event_payload.get("action", intent["action"])),
+            edition_id=str(event_payload.get("edition_id", intent["edition_id"])),
+            version_num=int(event_payload.get("version_num", intent["version_num"])),
+            config_hash=str(event_payload.get("config_hash", intent["config_hash"])),
+            invalidated_caches=dict(event_payload.get("invalidated_caches", {})),
+            actor=str(event_payload.get("actor", "system")),
+            intent_key=intent["intent_key"],
+            recovered=bool(event_payload.get("recovered", False)),
+            recovery_reason=str(event_payload.get("recovery_reason", "")),
+        )
+
+    def _deliver_intent(self, intent: dict[str, Any]) -> str:
+        """Deliver one outbox intent to the ledger and mark it sent. Returns the key."""
+        key = intent["intent_key"]
+        if self._ledger is None:
+            # No audit sink configured in this wiring; drop the intent as delivered.
+            self._store.mark_intent_sent(key)
+            return key
+        event = self._event_from_intent(intent)
+        try:
+            self._ledger.record_edition_transition(event, idempotency_key=key)
+            self._store.mark_intent_sent(key)
+        except Exception:
+            # Keep the intent PENDING so a later recovery pass retries.
+            self._store.mark_intent_failed(key)
+            raise
+        return key
+
+    def _flush_audit_intents(self) -> list[str]:
+        """Deliver all pending outbox intents to the hash-chained ledger exactly once."""
+        return [self._deliver_intent(intent) for intent in self._store.list_pending_intents()]
+
+    def recover_audit_writes(self) -> dict[str, Any]:
+        """Recover audit continuity after an interrupted ledger write or process restart.
+
+        Two layers are reconciled:
+
+        1. transactional outbox intents left PENDING because ledger delivery was interrupted;
+        2. edition rows whose transition event is absent from the ledger entirely (e.g. a
+           crash between the edition commit and outbox/audit write in an older path).
+
+        Every repaired entry is appended to the same SHA-256 hash chain and marked
+        ``recovered=True``; the chain remains verifiable.
+        """
+        flushed: list[str] = []
+        flush_errors: list[dict[str, str]] = []
+        for intent in self._store.list_pending_intents():
+            try:
+                flushed.append(self._deliver_intent(intent))
+            except Exception as exc:  # noqa: BLE001 - recovery must report and continue
+                flush_errors.append({"intent_key": intent["intent_key"], "error": f"{type(exc).__name__}: {exc}"})
+
+        recovered: list[dict[str, Any]] = self._reconcile_missing_transitions()
+        report: dict[str, Any] = {
+            "flushed_intent_keys": flushed,
+            "flush_errors": flush_errors,
+            "recovered_transitions": recovered,
+            "recovered_count": len(recovered),
+        }
+        if self._ledger is not None:
+            report["ledger_verification"] = self._ledger.verify_integrity().to_dict()
+        return report
+
+    def _reconcile_missing_transitions(self) -> list[dict[str, Any]]:
+        """Append recovered EDITION_TRANSITION entries for committed editions lacking audit."""
+        if self._ledger is None:
+            return []
+        editions = self._store.list_editions()  # newest first
+        existing_pairs: set[tuple[str, int]] = set()
+        for entry in self._ledger.recent_entries(limit=100000, kind=LedgerEntryKind.EDITION_TRANSITION):
+            payload = entry.get("payload", {})
+            if payload.get("edition_id") and payload.get("version_num") is not None:
+                existing_pairs.add((str(payload["edition_id"]), int(payload["version_num"])))
+
+        recovered: list[dict[str, Any]] = []
+        for record in reversed(editions):  # commit order
+            # Version 1 is the bootstrap seed, which by design has no switch audit event.
+            if record.version_num <= 1:
+                continue
+            if (record.edition_id, record.version_num) in existing_pairs:
+                continue
+            idem_key = f"RECONCILE:DEPLOY:v{record.version_num}:{record.edition_id}"
+            event = EditionTransitionEvent(
+                action="DEPLOY",
+                edition_id=record.edition_id,
+                version_num=record.version_num,
+                config_hash=record.config_hash,
+                invalidated_caches={},
+                actor="audit_recovery",
+                intent_key=idem_key,
+                recovered=True,
+                recovery_reason="edition_switch_committed_but_audit_write_interrupted",
+            )
+            appended = self._ledger.record_edition_transition(event, idempotency_key=idem_key)
+            recovered.append(
+                {
+                    "seq_id": appended["seq_id"],
+                    "edition_id": record.edition_id,
+                    "version_num": record.version_num,
+                    "entry_hash": appended["entry_hash"],
+                    "idempotency_key": idem_key,
+                }
+            )
+        return recovered
+
     def _propagate(
         self,
         record: LexiconEditionRecord,
         *,
         action: str,
         actor: str = "system",
-        record_ledger: bool = True,
     ) -> dict[str, int]:
-        """Propagate (edition_id, config_hash) to syngraph, lot_gate, timbre_scorer, and ledger."""
+        """Propagate (edition_id, config_hash) to syngraph, lot_gate, and timbre_scorer."""
         invalidated: dict[str, int] = {}
         payload = record.payload
         nodes = _extract_catalog_nodes(payload) if "catalog_skus" in payload else None
@@ -216,15 +385,4 @@ class ReedDictPublisherService:
                 ood_energy_threshold=ood_th,
             )
 
-        if record_ledger and self._ledger is not None:
-            self._ledger.record_edition_transition(
-                EditionTransitionEvent(
-                    action=action,
-                    edition_id=record.edition_id,
-                    version_num=record.version_num,
-                    config_hash=record.config_hash,
-                    invalidated_caches=invalidated,
-                    actor=actor,
-                )
-            )
         return invalidated

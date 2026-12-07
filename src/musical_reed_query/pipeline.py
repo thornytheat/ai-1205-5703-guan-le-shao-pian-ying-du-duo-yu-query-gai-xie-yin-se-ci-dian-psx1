@@ -1,13 +1,27 @@
-"""End-to-end orchestration pipeline connecting all seven reed query subpackages."""
+"""End-to-end orchestration pipeline connecting all seven reed query subpackages.
+
+Beyond the original seven-module chain this layer owns the two version axes required by the
+batch inspection receipt contract:
+
+* dictionary edition pinning (``edition_id`` / ``version_num`` / ``config_hash``);
+* calibration version governance (bundled vs adjudicated online fine-tune).
+
+It also provides crash-recoverable audit reconciliation and point-in-time historical replay.
+"""
 
 from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from musical_reed_query.calibration_governance import (
+    CalibrationGovernanceService,
+    AdjudicationMode,
+)
 from musical_reed_query.cane_cut_normalizer import CaneCutNormalizerService
 from musical_reed_query.core import (
+    ReedDomainError,
     load_json_asset,
     project_root_dir,
     resolve_state_dir,
@@ -18,13 +32,22 @@ from musical_reed_query.mouthpiece_syngraph import (
     MouthpieceSyngraphService,
     RewriteEdge,
 )
+from musical_reed_query.query_chain import QueryRuntime, execute_query_chain
+from musical_reed_query.receipts import (
+    BATCH_RECEIPT_SCHEMA,
+    VersionBasis,
+    new_batch_id,
+    new_receipt_id,
+    utc_now_iso,
+)
 from musical_reed_query.reed_dict_publisher import (
     EditionDeployOutcome,
     ReedDictPublisherService,
 )
+from musical_reed_query.reed_dict_publisher.service import _extract_lot_rules
 from musical_reed_query.reed_rewrite_ledger import (
+    LedgerEntryKind,
     ReedRewriteLedgerService,
-    RewriteLedgerRecord,
 )
 from musical_reed_query.reed_strength_lexer import ReedStrengthLexerService
 from musical_reed_query.timbre_logit_scorer import TimbreLogitScorerService
@@ -33,10 +56,11 @@ from musical_reed_query.timbre_logit_scorer.acoustic_calibrator import (
     fit_temperature_scaling,
     stabilized_logsumexp,
 )
+from musical_reed_query.versioned_runtime import build_runtime_from_edition
 
 
 class ReedQueryPipeline:
-    """Coordinates lexical analysis, cane normalization, graph rewrite, lot gating, timbre scoring, and WAL audit."""
+    """Coordinates lexical analysis, cane normalization, graph rewrite, lot gating, timbre scoring, WAL audit, version pinning, and recovery."""
 
     def __init__(
         self,
@@ -45,8 +69,10 @@ class ReedQueryPipeline:
         config_path: str | Path | None = None,
         catalog_path: str | Path | None = None,
         lots_path: str | Path | None = None,
+        auto_recover_audit: bool = True,
     ) -> None:
         root = project_root_dir()
+        self.root = root
         self.state_dir = resolve_state_dir(state_dir)
         self.policy_cfg = load_json_asset(config_path or (root / "configs" / "reed_policy.json"))
         self.catalog_data = load_json_asset(catalog_path or (root / "sample_data" / "reed_catalog_v2.json"))
@@ -133,19 +159,71 @@ class ReedQueryPipeline:
             notes="bootstrap_initial_lexicon",
         )
 
-    def _compute_lexical_coverage(self, lexed: Any) -> float:
-        score = 0.0
-        if lexed.brand is not None:
-            score += 0.30
-        if lexed.cut is not None:
-            score += 0.25
-        if lexed.instrument is not None:
-            score += 0.30
-        if lexed.strength_value is not None:
-            score += 0.15
-        if lexed.brand is None and lexed.cut is None and lexed.instrument is None:
-            return 0.0
-        return round(min(1.0, score), 4)
+        # Persistent calibration version registry (online fine-tunes survive restarts).
+        self.governance = CalibrationGovernanceService(
+            self.state_dir / "reed_calibration.sqlite",
+            config=self.policy_cfg.get("calibration_governance"),
+        )
+
+        # Recover any edition switch whose audit write was interrupted before serving.
+        self.startup_recovery: dict[str, Any] | None = None
+        if auto_recover_audit:
+            try:
+                self.startup_recovery = self.recover_audit_writes()
+            except Exception as exc:  # noqa: BLE001 - startup must stay usable for read-only paths
+                self.startup_recovery = {"error": f"{type(exc).__name__}: {exc}"}
+
+        # Reload the effective calibration basis (online if still compatible, else bundled).
+        active_ed = self.publisher.active_edition()
+        restored_cal = self.governance.restore_on_startup(active_ed)
+        self.timbre_scorer.apply_calibration(
+            calibration_id=restored_cal.calibration_id,
+            calibration_hash=restored_cal.calibration_hash,
+            calibration_source=restored_cal.source.value
+            if hasattr(restored_cal.source, "value")
+            else str(restored_cal.source),
+            temperature=restored_cal.temperature,
+            ood_energy_threshold=restored_cal.ood_energy_threshold,
+            ood_distance_threshold=restored_cal.ood_distance_threshold,
+        )
+
+    # ------------------------------------------------------------------ version basis
+
+    def _live_runtime(self) -> QueryRuntime:
+        return QueryRuntime(
+            lexer=self.lexer,
+            normalizer=self.normalizer,
+            syngraph=self.syngraph,
+            lot_gate=self.lot_gate,
+            timbre_scorer=self.timbre_scorer,
+            sku_index=self._sku_index,
+        )
+
+    def current_basis(
+        self,
+        *,
+        edition: Any | None = None,
+        batch_id: str | None = None,
+        pin_scope: str = "SINGLE_QUERY",
+    ) -> VersionBasis:
+        """Resolve the exact dictionary + calibration version basis currently in force."""
+        ed = edition or self.publisher.active_edition()
+        cal = self.governance.effective_for(ed)
+        return VersionBasis.from_records(ed, cal, batch_id=batch_id, pin_scope=pin_scope)
+
+    def calibration_status(self) -> dict[str, Any]:
+        """Return the active version basis, governance gates, and all persisted calibrations."""
+        ed = self.publisher.active_edition()
+        basis = self.current_basis(edition=ed)
+        return {
+            "active_basis": basis.to_dict(),
+            "governance_config": self.governance.config.to_dict(),
+            "versions": [c.to_dict() for c in self.governance.list_versions()],
+            "scorer": self.timbre_scorer.cache_stats(),
+            "startup_recovery": self.startup_recovery,
+        }
+
+    # ------------------------------------------------------------------ query entry
 
     def run_query(
         self,
@@ -158,128 +236,28 @@ class ReedQueryPipeline:
         requested_lot: str = "",
         evaluated_at: str | datetime | None = None,
         record_ledger: bool = True,
+        batch_id: str | None = None,
+        receipt_id: str | None = None,
     ) -> dict[str, Any]:
         """Execute the full multilingual reed query rewrite, lot gate, and timbre calibration chain."""
-        active_ed = self.publisher.active_edition()
-        lexed = self.lexer.analyze(raw_text)
-        lex_cov = self._compute_lexical_coverage(lexed)
-
-        normalized = self.normalizer.normalize(
-            brand=lexed.brand,
-            cut=lexed.cut,
-            instrument=lexed.instrument,
-            strength_value=lexed.strength_value,
+        basis = self.current_basis(batch_id=batch_id, pin_scope="SINGLE_QUERY" if batch_id is None else "BATCH")
+        return execute_query_chain(
+            raw_text,
+            query_id=query_id,
+            runtime=self._live_runtime(),
+            basis=basis,
+            ledger=self.ledger,
+            record_ledger=record_ledger,
             mouthpiece_tip_mm=mouthpiece_tip_mm,
-            mouthpiece_facing=mouthpiece_facing or lexed.facing_hint,
-        )
-
-        rewrite_res = self.syngraph.rewrite(
-            brand=normalized.brand,
-            cut=normalized.cut,
-            instrument=normalized.instrument,
-            stiffness_index=normalized.stiffness_index,
-            mouthpiece_tip_mm=mouthpiece_tip_mm,
-        )
-
-        query_lot = requested_lot.strip().upper() or (lexed.lot_codes[0] if lexed.lot_codes else "")
-        query_lot_decision = self.lot_gate.evaluate_lot(
-            lot_code=query_lot,
-            sku_id=rewrite_res.source_sku or "",
+            mouthpiece_facing=mouthpiece_facing,
+            target_timbre=target_timbre,
+            requested_lot=requested_lot,
             evaluated_at=evaluated_at,
+            batch_id=batch_id,
+            receipt_id=receipt_id or new_receipt_id("RCP"),
         )
 
-        blocked_tickets: list[dict[str, Any]] = []
-        if query_lot_decision.blocked or query_lot_decision.disposition.value != "ALLOWED":
-            blocked_tickets.append(query_lot_decision.to_dict())
-
-        # Filter rewrite candidates through lot gate and collect SKU vectors for timbre scoring
-        candidate_dicts: list[dict[str, Any]] = []
-        for cand in rewrite_res.candidates:
-            sku_meta = self._sku_index.get(cand.target_sku)
-            if sku_meta is None:
-                continue
-            cand_lot = str(sku_meta.get("active_lot", ""))
-            cand_lot_decision = self.lot_gate.evaluate_lot(
-                lot_code=cand_lot,
-                sku_id=cand.target_sku,
-                evaluated_at=evaluated_at,
-            )
-            if cand_lot_decision.blocked:
-                blocked_tickets.append(cand_lot_decision.to_dict())
-                continue
-            candidate_dicts.append(
-                {
-                    "sku_id": cand.target_sku,
-                    "stiffness_index": float(sku_meta["stiffness_index"]),
-                    "timbre_vector": sku_meta["timbre_vector"],
-                    "rewrite_path": list(cand.path),
-                    "rewrite_score": cand.normalized_score,
-                    "active_lot": cand_lot,
-                }
-            )
-
-        resolved_timbre = target_timbre or (lexed.timbre_hints[0] if lexed.timbre_hints else "balanced_orchestral")
-        timbre_res = self.timbre_scorer.score_candidates(
-            target_timbre=resolved_timbre,
-            target_stiffness=normalized.stiffness_index,
-            candidates=candidate_dicts,
-            lexical_coverage=lex_cov,
-        )
-
-        final_recs: list[dict[str, Any]] = []
-        if not timbre_res.is_ood:
-            cand_by_sku = {c["sku_id"]: c for c in candidate_dicts}
-            for item in timbre_res.ranked_candidates:
-                meta = cand_by_sku.get(item.sku_id, {})
-                final_recs.append(
-                    {
-                        "sku_id": item.sku_id,
-                        "calibrated_prob": round(item.calibrated_prob, 6),
-                        "timbre_alignment": round(item.timbre_alignment, 4),
-                        "rewrite_path": meta.get("rewrite_path", [item.sku_id]),
-                        "active_lot": meta.get("active_lot", ""),
-                    }
-                )
-
-        top_sku = final_recs[0]["sku_id"] if final_recs else None
-        ledger_entry = None
-        if record_ledger:
-            ledger_entry = self.ledger.record_query_rewrite(
-                RewriteLedgerRecord(
-                    query_id=query_id,
-                    raw_query=raw_text,
-                    edition_id=active_ed.edition_id,
-                    config_hash=active_ed.config_hash,
-                    top_target_sku=top_sku,
-                    blocked_lot_code=query_lot or None,
-                    lot_blocked=query_lot_decision.blocked,
-                    is_ood=timbre_res.is_ood,
-                    free_energy=timbre_res.free_energy,
-                    payload={
-                        "query_id": query_id,
-                        "detected_language": lexed.detected_language,
-                        "normalized_stiffness": round(normalized.stiffness_index, 4),
-                        "top_target_sku": top_sku,
-                        "lot_blocked": query_lot_decision.blocked,
-                        "is_ood": timbre_res.is_ood,
-                    },
-                )
-            )
-
-        return {
-            "query_id": query_id,
-            "edition_id": active_ed.edition_id,
-            "config_hash": active_ed.config_hash,
-            "lexical_coverage": lex_cov,
-            "lexed": lexed.to_dict(),
-            "normalized_profile": normalized.to_dict(),
-            "rewrite_graph": rewrite_res.to_dict(),
-            "lot_gate_decision": query_lot_decision.to_dict(),
-            "discontinued_block_tickets": blocked_tickets,
-            "timbre_scoring": timbre_res.to_dict(),
-            "final_recommendations": final_recs,
-            "ledger_seq_id": ledger_entry["seq_id"] if ledger_entry else None,
-        }
+    # ------------------------------------------------------------------ editions
 
     def deploy_edition(
         self,
@@ -288,24 +266,464 @@ class ReedQueryPipeline:
         expected_version: int,
         payload_override: dict[str, Any] | None = None,
         notes: str = "",
+        actor: str = "lexicon_admin",
     ) -> EditionDeployOutcome:
         """Publish a new dictionary edition with optimistic locking and downstream cache invalidation."""
         base_payload = dict(self.publisher.active_edition().payload)
         if payload_override:
             base_payload.update(payload_override)
-        return self.publisher.deploy_edition(
+        outcome = self.publisher.deploy_edition(
             edition_id=edition_id,
             payload=base_payload,
             expected_version=expected_version,
             notes=notes,
+            actor=actor,
         )
+        self._sync_calibration_to_edition(outcome.edition)
+        return outcome
 
-    def rollback_edition(self, *, expected_version: int, target_version: int | None = None) -> EditionDeployOutcome:
+    def rollback_edition(
+        self,
+        *,
+        expected_version: int,
+        target_version: int | None = None,
+        actor: str = "lexicon_admin",
+    ) -> EditionDeployOutcome:
         """Roll back to a prior edition and invalidate downstream caches."""
-        return self.publisher.rollback_edition(
+        outcome = self.publisher.rollback_edition(
             expected_version=expected_version,
             target_version=target_version,
+            actor=actor,
         )
+        self._sync_calibration_to_edition(outcome.edition)
+        return outcome
+
+    def _sync_calibration_to_edition(self, edition: Any) -> None:
+        """A dictionary switch resets the calibration axis to that edition's bundled calibration."""
+        cal = self.governance.reset_to_bundled(edition)
+        self.timbre_scorer.apply_calibration(
+            calibration_id=cal.calibration_id,
+            calibration_hash=cal.calibration_hash,
+            calibration_source=cal.source.value if hasattr(cal.source, "value") else str(cal.source),
+            temperature=cal.temperature,
+            ood_energy_threshold=cal.ood_energy_threshold,
+            ood_distance_threshold=cal.ood_distance_threshold,
+        )
+
+    # ------------------------------------------------------------------ online calibration
+
+    def submit_online_calibration(
+        self,
+        *,
+        temperature: float | None = None,
+        logits_batch: list[list[float]] | tuple[Any, ...] | None = None,
+        labels: list[int] | tuple[int, ...] | None = None,
+        sample_count: int | None = None,
+        raw_ece: float | None = None,
+        calibrated_ece: float | None = None,
+        raw_nll: float | None = None,
+        calibrated_nll: float | None = None,
+        evidence: dict[str, Any] | None = None,
+        notes: str = "online_finetune",
+        actor: str = "online_tuner",
+        calibration_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit an online fine-tune; the governance system adjudicates independent activation.
+
+        When validation logits/labels are supplied, temperature scaling is fitted first and the
+        ECE/NLL evidence is attached to the proposal. A returned ``mode`` of
+        ``INDEPENDENT_ACTIVATION`` means the calibration is now the effective calibration axis
+        without a dictionary release; ``BUNDLED_RELEASE`` means it is staged for the next
+        dictionary edition; ``REJECTED`` means the proposal is unsafe/incompatible.
+        """
+        active_ed = self.publisher.active_edition()
+        metrics: dict[str, float] = {}
+        fitted_temperature = temperature
+        if logits_batch is not None and labels is not None:
+            summary = fit_temperature_scaling(logits_batch, labels)
+            fitted_temperature = summary.fitted_temperature
+            metrics = {
+                "raw_ece": summary.raw_ece,
+                "calibrated_ece": summary.calibrated_ece,
+                "raw_nll": summary.raw_nll,
+                "calibrated_nll": summary.calibrated_nll,
+            }
+            if sample_count is None:
+                sample_count = len(labels)
+        if fitted_temperature is None:
+            raise ReedDomainError(
+                "ERR_CALIBRATION_PARAMETERS_REQUIRED",
+                "submit_online_calibration requires temperature or validation logits/labels",
+                http_status=400,
+            )
+
+        adjudication = self.governance.submit_finetune(
+            active_edition=active_ed,
+            temperature=fitted_temperature,
+            sample_count=int(sample_count or 0),
+            raw_ece=raw_ece if raw_ece is not None else metrics.get("raw_ece"),
+            calibrated_ece=calibrated_ece if calibrated_ece is not None else metrics.get("calibrated_ece"),
+            raw_nll=raw_nll if raw_nll is not None else metrics.get("raw_nll"),
+            calibrated_nll=calibrated_nll
+            if calibrated_nll is not None
+            else metrics.get("calibrated_nll"),
+            evidence=evidence or metrics or {},
+            notes=notes,
+            calibration_id=calibration_id,
+            actor=actor,
+        )
+        cal_record = adjudication.calibration
+        idem_key = f"CAL-DEC-{cal_record.calibration_id if cal_record else 'unknown'}"
+        self.ledger.append_audit(
+            kind=LedgerEntryKind.CALIBRATION_ADJUDICATION,
+            edition_id=active_ed.edition_id,
+            config_hash=active_ed.config_hash,
+            payload=adjudication.to_dict(),
+            idempotency_key=idem_key,
+        )
+
+        if adjudication.mode == AdjudicationMode.INDEPENDENT_ACTIVATION and cal_record is not None:
+            self.timbre_scorer.apply_calibration(
+                calibration_id=cal_record.calibration_id,
+                calibration_hash=cal_record.calibration_hash,
+                calibration_source=cal_record.source.value
+                if hasattr(cal_record.source, "value")
+                else str(cal_record.source),
+                temperature=cal_record.temperature,
+                ood_energy_threshold=cal_record.ood_energy_threshold,
+                ood_distance_threshold=cal_record.ood_distance_threshold,
+            )
+            self.ledger.append_audit(
+                kind=LedgerEntryKind.CALIBRATION_ACTIVATION,
+                edition_id=active_ed.edition_id,
+                config_hash=active_ed.config_hash,
+                payload={
+                    "calibration_id": cal_record.calibration_id,
+                    "calibration_hash": cal_record.calibration_hash,
+                    "calibration_source": str(cal_record.source),
+                    "mode": adjudication.mode.value,
+                    "reasons": list(adjudication.reasons),
+                    "gate_results": dict(adjudication.gate_results),
+                },
+                idempotency_key=f"CAL-ACT-{cal_record.calibration_id}",
+            )
+
+        return {
+            "adjudication": adjudication.to_dict(),
+            "active_basis": self.current_basis(edition=active_ed).to_dict(),
+            "scorer": self.timbre_scorer.cache_stats(),
+        }
+
+    # ------------------------------------------------------------------ audit recovery
+
+    def recover_audit_writes(self) -> dict[str, Any]:
+        """Redeliver interrupted audit intents and reconcile missing edition transition events."""
+        return self.publisher.recover_audit_writes()
+
+    def recover_audit(self) -> dict[str, Any]:
+        """Alias for :meth:`recover_audit_writes`."""
+        return self.recover_audit_writes()
+
+    # ------------------------------------------------------------------ batch inspection
+
+    def run_batch_inspection(
+        self,
+        queries: list[dict[str, Any]] | None = None,
+        *,
+        queries_path: str | Path | None = None,
+        batch_id: str | None = None,
+        progress_hook: Callable[[int, dict[str, Any], dict[str, Any]], None] | None = None,
+        export_path: str | Path | None = None,
+        record_receipt_ledger: bool = True,
+    ) -> dict[str, Any]:
+        """Run a batch under one pinned dictionary + calibration basis.
+
+        The basis is captured once before the first query and an isolated runtime is built from
+        that frozen edition snapshot. A concurrent deploy/rollback during the batch changes the
+        live services but cannot alter any result in this batch; every receipt carries the same
+        pinned versions and the consistency block proves no version mixing occurred.
+        """
+        if queries is None:
+            if queries_path is not None:
+                q_data = load_json_asset(queries_path)
+                queries = list(q_data.get("queries", ()))
+            else:
+                q_data = load_json_asset(self.root / "sample_data" / "multilingual_queries.json")
+                queries = list(q_data.get("queries", ()))
+        elif isinstance(queries, dict):
+            queries = list(queries.get("queries", ()))
+        queries = list(queries)
+
+        batch_id = batch_id or new_batch_id()
+        issued_at = utc_now_iso()
+        pinned_edition = self.publisher.active_edition()
+        basis = self.current_basis(edition=pinned_edition, batch_id=batch_id, pin_scope="BATCH_PINNED")
+        pinned_runtime = build_runtime_from_edition(
+            pinned_edition,
+            basis,
+            default_policy=self.policy_cfg,
+        )
+
+        results: list[dict[str, Any]] = []
+        items: list[dict[str, Any]] = []
+        for index, raw_item in enumerate(queries):
+            item = {"raw_text": str(raw_item)} if isinstance(raw_item, str) else (raw_item or {})
+            query_id = str(item.get("query_id") or f"BATCH-Q-{index + 1:03d}")
+            raw_text = str(item.get("raw_text") or item.get("query") or "")
+            receipt_id = f"RCP-{batch_id.split('-')[-1]}-{index + 1:03d}"
+            result = execute_query_chain(
+                raw_text,
+                query_id=query_id,
+                runtime=pinned_runtime,
+                basis=basis,
+                ledger=self.ledger,
+                record_ledger=True,
+                mouthpiece_tip_mm=item.get("mouthpiece_tip_mm"),
+                mouthpiece_facing=item.get("mouthpiece_facing"),
+                target_timbre=item.get("target_timbre"),
+                requested_lot=str(item.get("requested_lot", "")),
+                evaluated_at=item.get("evaluated_at"),
+                batch_id=batch_id,
+                receipt_id=receipt_id,
+            )
+            results.append(result)
+            items.append(
+                {
+                    "query_id": query_id,
+                    "receipt_id": receipt_id,
+                    "dictionary_edition_id": result["version_basis"]["dictionary_edition_id"],
+                    "dictionary_version_num": result["version_basis"]["dictionary_version_num"],
+                    "config_hash": result["version_basis"]["dictionary_config_hash"],
+                    "calibration_id": result["version_basis"]["calibration_id"],
+                    "calibration_hash": result["version_basis"]["calibration_hash"],
+                    "calibration_source": result["version_basis"]["calibration_source"],
+                    "lot_blocked": result["lot_gate_decision"]["blocked"],
+                    "block_disposition": result["lot_gate_decision"]["disposition"],
+                    "top_target_sku": result.get("receipt", {}).get("top_target_sku"),
+                    "ledger_seq_id": result["ledger_seq_id"],
+                }
+            )
+            if progress_hook is not None:
+                progress_hook(index, item, result)
+
+        basis_keys = {
+            (
+                r["version_basis"]["dictionary_edition_id"],
+                r["version_basis"]["dictionary_version_num"],
+                r["version_basis"]["dictionary_config_hash"],
+                r["version_basis"]["calibration_id"],
+                r["version_basis"]["calibration_hash"],
+            )
+            for r in results
+        }
+        consistency = {
+            "all_results_same_dictionary_edition": len({k[0] for k in basis_keys}) == 1,
+            "all_results_same_dictionary_version": len({k[1] for k in basis_keys}) == 1,
+            "all_results_same_config_hash": len({k[2] for k in basis_keys}) == 1,
+            "all_results_same_calibration_version": len({k[3] for k in basis_keys}) == 1,
+            "all_results_same_calibration_hash": len({k[4] for k in basis_keys}) == 1,
+            "pinned_basis_matches_every_result": all(
+                r["version_basis"]["dictionary_version_num"] == basis.dictionary_version_num
+                and r["version_basis"]["calibration_id"] == basis.calibration_id
+                for r in results
+            ),
+            "distinct_basis_count": len(basis_keys),
+            "mixed_versions_detected": len(basis_keys) > 1,
+        }
+
+        batch_receipt: dict[str, Any] = {
+            "schema": BATCH_RECEIPT_SCHEMA,
+            "batch_id": batch_id,
+            "receipt_id": f"BRC-{batch_id.split('-')[-1]}",
+            "issued_at_utc": issued_at,
+            "pin_scope": "BATCH_PINNED",
+            "pinned": True,
+            "basis": basis.to_dict(),
+            "query_count": len(queries),
+            "blocked_count": sum(1 for r in results if r["lot_gate_decision"]["blocked"]),
+            "ood_rejected_count": sum(1 for r in results if r["timbre_scoring"]["is_ood"]),
+            "consistency": consistency,
+            "items": items,
+        }
+
+        if record_receipt_ledger:
+            self.ledger.append_audit(
+                kind=LedgerEntryKind.BATCH_RECEIPT,
+                edition_id=basis.dictionary_edition_id,
+                config_hash=basis.dictionary_config_hash,
+                payload=batch_receipt,
+                idempotency_key=f"BATCH-RECEIPT-{batch_id}",
+            )
+
+        verification = self.ledger.verify_integrity().to_dict()
+        report = {
+            **batch_receipt,
+            "results": results,
+            "ledger_verification": verification,
+        }
+
+        if export_path is not None:
+            from musical_reed_query.core import atomic_write_json
+
+            written = atomic_write_json(Path(export_path), report)
+            report["exported_receipt_path"] = str(written)
+        return report
+
+    def run_batch(
+        self,
+        queries: list[dict[str, Any]] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for :meth:`run_batch_inspection`."""
+        return self.run_batch_inspection(queries, **kwargs)
+
+    # ------------------------------------------------------------------ historical replay
+
+    def replay_historical_query(
+        self,
+        *,
+        query_id: str | None = None,
+        edition_id: str | None = None,
+        version_num: int | None = None,
+        lot_code: str | None = None,
+        sku_id: str = "",
+        evaluated_at: str | datetime | None = None,
+    ) -> dict[str, Any]:
+        """Re-check an old inquiry against the exact historical dictionary edition.
+
+        The lot rules embedded in the stored edition payload are reconstructed into an
+        isolated gate, so the historical half-open window verdict (the batch blocking
+        conclusion at that time) is reproduced even after newer editions changed the rules.
+        """
+        original_entry: dict[str, Any] | None = None
+        original_payload: dict[str, Any] = {}
+        record: Any = None
+
+        if edition_id is not None:
+            record = self.publisher.get_edition(edition_id=edition_id)
+        elif version_num is not None:
+            record = self.publisher.get_edition(version_num=version_num)
+        elif query_id is not None:
+            original_entry = self.ledger.find_query_record(query_id)
+            if original_entry is None:
+                raise ReedDomainError(
+                    "ERR_QUERY_RECORD_NOT_FOUND",
+                    f"No ledger query record found for query_id={query_id}",
+                    http_status=404,
+                    details={"query_id": query_id},
+                )
+            original_payload = dict(original_entry.get("payload", {}))
+            record = self.publisher.get_edition(edition_id=str(original_entry["edition_id"]))
+        else:
+            raise ReedDomainError(
+                "ERR_MISSING_FIELDS",
+                "replay requires query_id, edition_id, or version_num",
+                http_status=400,
+            )
+
+        if record is None:
+            raise ReedDomainError(
+                "ERR_HISTORICAL_EDITION_NOT_FOUND",
+                "The dictionary edition referenced by the historical inquiry is not stored",
+                http_status=404,
+                details={"edition_id": edition_id, "version_num": version_num, "query_id": query_id},
+            )
+
+        rules = _extract_lot_rules(record.payload) if isinstance(record.payload, dict) and "lots" in record.payload else ()
+        historical_gate = DiscontinuedLotGateService(
+            rules,
+            edition_id=record.edition_id,
+            config_hash=record.config_hash,
+        )
+
+        resolved_lot = lot_code or original_payload.get("blocked_lot_code") or ""
+        resolved_sku = sku_id or original_payload.get("lot_sku_id") or ""
+        resolved_at = evaluated_at or original_payload.get("evaluated_at_utc")
+        decision = historical_gate.evaluate_lot(
+            lot_code=str(resolved_lot or ""),
+            sku_id=str(resolved_sku or ""),
+            evaluated_at=resolved_at,
+        )
+
+        original_blocked = original_payload.get("lot_blocked")
+        original_disposition = original_payload.get("lot_disposition")
+        if original_entry is not None and original_blocked is None:
+            original_blocked = original_entry.get("lot_blocked") if "lot_blocked" in original_entry else None
+        conclusion_reproduced = True
+        if original_blocked is not None:
+            conclusion_reproduced = bool(decision.blocked) == bool(original_blocked)
+        disposition_matches = (
+            original_disposition is None or decision.disposition.value == original_disposition
+        )
+
+        historical_cal = self.governance.bundled_for(record)
+        return {
+            "query_id": query_id,
+            "historical_edition": record.to_dict(include_payload=False),
+            "historical_calibration": historical_cal.basis_dict(),
+            "replay_basis": VersionBasis.from_records(record, historical_cal, pin_scope="HISTORICAL_REPLAY").to_dict(),
+            "lot_code": decision.lot_code,
+            "sku_id": decision.sku_id,
+            "evaluated_at_utc": decision.evaluated_at_utc,
+            "replayed_lot_decision": decision.to_dict(),
+            "original_lot_blocked": original_blocked,
+            "original_disposition": original_disposition,
+            "block_conclusion_reproduced": conclusion_reproduced,
+            "disposition_matches": disposition_matches,
+            "conclusion": (
+                "HISTORICAL_BLOCK_CONCLUSION_REPRODUCED"
+                if conclusion_reproduced and disposition_matches
+                else "HISTORICAL_CONCLUSION_MISMATCH"
+            ),
+            "ledger_seq_id": original_entry["seq_id"] if original_entry is not None else None,
+        }
+
+    def replay_lot_decision(self, **kwargs: Any) -> dict[str, Any]:
+        """Alias for :meth:`replay_historical_query`."""
+        return self.replay_historical_query(**kwargs)
+
+    # ------------------------------------------------------------------ API aliases
+
+    def run_batch_receipt(self, queries: list[dict[str, Any]] | None = None, **kwargs: Any) -> dict[str, Any]:
+        """Alias for :meth:`run_batch_inspection` (issue a pinned batch receipt)."""
+        return self.run_batch_inspection(queries, **kwargs)
+
+    def issue_batch_receipt(self, queries: list[dict[str, Any]] | None = None, **kwargs: Any) -> dict[str, Any]:
+        """Alias for :meth:`run_batch_inspection`."""
+        return self.run_batch_inspection(queries, **kwargs)
+
+    def create_batch_receipt(self, queries: list[dict[str, Any]] | None = None, **kwargs: Any) -> dict[str, Any]:
+        """Alias for :meth:`run_batch_inspection`."""
+        return self.run_batch_inspection(queries, **kwargs)
+
+    def recover_audit_log(self) -> dict[str, Any]:
+        """Alias for :meth:`recover_audit_writes`."""
+        return self.recover_audit_writes()
+
+    def replay_query(self, **kwargs: Any) -> dict[str, Any]:
+        """Alias for :meth:`replay_historical_query`."""
+        return self.replay_historical_query(**kwargs)
+
+    def replay_by_edition(self, **kwargs: Any) -> dict[str, Any]:
+        """Alias for :meth:`replay_historical_query`."""
+        return self.replay_historical_query(**kwargs)
+
+    def online_finetune(self, **kwargs: Any) -> dict[str, Any]:
+        """Alias for :meth:`submit_online_calibration`."""
+        return self.submit_online_calibration(**kwargs)
+
+    def propose_calibration(self, **kwargs: Any) -> dict[str, Any]:
+        """Alias for :meth:`submit_online_calibration`."""
+        return self.submit_online_calibration(**kwargs)
+
+    def adjudicate_calibration_proposal(self, proposal: Any, *, active_edition: Any | None = None) -> dict[str, Any]:
+        """Expose the system adjudication ruling for an externally constructed proposal."""
+        ed = active_edition or self.publisher.active_edition()
+        bundled = self.governance.bundled_for(ed)
+        decision = self.governance.governor.adjudicate(proposal, active_edition=ed, bundled=bundled)
+        return decision.to_dict()
+
+    # ------------------------------------------------------------------ demos
 
     def run_batch_demo(self, queries_path: str | Path | None = None) -> dict[str, Any]:
         """Run all realistic multilingual queries from sample_data and verify the ledger hash chain."""

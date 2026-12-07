@@ -15,6 +15,7 @@
 | `音色对数几率校准与拒识` | 计算稳定 LogSumExp/Softmax、温度缩放 ECE 与能量 OOD 拒识 | `src/musical_reed_query/timbre_logit_scorer/acoustic_calibrator.py` `src/musical_reed_query/timbre_logit_scorer/contracts.py` `src/musical_reed_query/timbre_logit_scorer/service.py` | `tests/test_timbre_logit_scorer.py` |
 | `词典 WAL 发版与传播器` | 乐观锁提交/回滚词典版本并联动下游三模块缓存失效 | `src/musical_reed_query/reed_dict_publisher/lexicon_wal.py` `src/musical_reed_query/reed_dict_publisher/contracts.py` `src/musical_reed_query/reed_dict_publisher/service.py` | `tests/test_reed_dict_publisher.py` |
 | `改写流水与完整性账本` | 写入 SHA-256 哈希链审计日志并支持防篡改校验与快照导出 | `src/musical_reed_query/reed_rewrite_ledger/audit_archive.py` `src/musical_reed_query/reed_rewrite_ledger/contracts.py` `src/musical_reed_query/reed_rewrite_ledger/service.py` | `tests/test_reed_rewrite_ledger.py` |
+| `校准版次治理与批查回执` | 词典/校准双版本轴回执、在线微调系统裁决单独生效、审计中断恢复、批查版次钉扎与历史版次回放 | `src/musical_reed_query/calibration_governance/` `src/musical_reed_query/receipts.py` `src/musical_reed_query/query_chain.py` `src/musical_reed_query/versioned_runtime.py` `src/musical_reed_query/pipeline.py` | `tests/test_versioned_receipt_governance.py` |
 
 ## 关键工程约束与不变量
 

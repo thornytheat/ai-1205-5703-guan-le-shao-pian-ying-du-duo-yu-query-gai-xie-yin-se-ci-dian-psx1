@@ -26,6 +26,11 @@ ROUTE_INDEX: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/reeds/dict/deploy", "module": "reed_dict_publisher", "description": "Optimistic-lock dictionary deploy & cache invalidation"},
     {"method": "POST", "path": "/api/v1/reeds/dict/rollback", "module": "reed_dict_publisher", "description": "Atomic edition rollback & cache invalidation"},
     {"method": "GET", "path": "/api/v1/reeds/ledger", "module": "reed_rewrite_ledger", "description": "Recent hash-chained ledger entries & verification"},
+    {"method": "GET", "path": "/api/v1/reeds/calibration/active", "module": "calibration_governance", "description": "Active dictionary+calibration version basis and governance gates"},
+    {"method": "POST", "path": "/api/v1/reeds/calibration/finetune", "module": "calibration_governance", "description": "Submit online fine-tune; system adjudicates independent activation"},
+    {"method": "POST", "path": "/api/v1/reeds/batch-inspect", "module": "pipeline", "description": "Version-pinned batch inspection receipt (no mixed dictionary editions)"},
+    {"method": "POST", "path": "/api/v1/reeds/audit/recover", "module": "reed_dict_publisher", "description": "Recover interrupted audit writes and reconcile missing transition events"},
+    {"method": "POST", "path": "/api/v1/reeds/replay", "module": "pipeline", "description": "Re-check a historical inquiry against its pinned dictionary edition"},
 )
 
 
@@ -69,6 +74,7 @@ def make_handler(pipeline: ReedQueryPipeline) -> type[BaseHTTPRequestHandler]:
             try:
                 if path == "/healthz":
                     ed = pipeline.publisher.active_edition()
+                    basis = pipeline.current_basis(edition=ed)
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -77,11 +83,17 @@ def make_handler(pipeline: ReedQueryPipeline) -> type[BaseHTTPRequestHandler]:
                             "active_edition": ed.edition_id,
                             "version_num": ed.version_num,
                             "config_hash": ed.config_hash,
+                            "calibration_id": basis.calibration_id,
+                            "calibration_source": basis.calibration_source,
+                            "calibration_hash": basis.calibration_hash,
                         },
                     )
                     return
                 if path == "/routes":
                     self._send_json(HTTPStatus.OK, {"routes": list(ROUTE_INDEX)})
+                    return
+                if path == "/api/v1/reeds/calibration/active":
+                    self._send_json(HTTPStatus.OK, pipeline.calibration_status())
                     return
                 if path == "/api/v1/reeds/dict/active":
                     ed = pipeline.publisher.active_edition()
@@ -208,6 +220,52 @@ def make_handler(pipeline: ReedQueryPipeline) -> type[BaseHTTPRequestHandler]:
                         target_version=body.get("target_version"),
                     )
                     self._send_json(HTTPStatus.OK, outcome.to_dict())
+                    return
+
+                if path == "/api/v1/reeds/calibration/finetune":
+                    result = pipeline.submit_online_calibration(
+                        temperature=body.get("temperature"),
+                        logits_batch=body.get("logits_batch"),
+                        labels=body.get("labels"),
+                        sample_count=body.get("sample_count"),
+                        raw_ece=body.get("raw_ece"),
+                        calibrated_ece=body.get("calibrated_ece"),
+                        raw_nll=body.get("raw_nll"),
+                        calibrated_nll=body.get("calibrated_nll"),
+                        evidence=body.get("evidence"),
+                        notes=str(body.get("notes", "api_online_finetune")),
+                        actor=str(body.get("actor", "online_tuner")),
+                        calibration_id=body.get("calibration_id"),
+                    )
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+
+                if path == "/api/v1/reeds/batch-inspect":
+                    queries = body.get("queries")
+                    result = pipeline.run_batch_inspection(
+                        queries=queries if isinstance(queries, list) else None,
+                        queries_path=body.get("queries_path"),
+                        batch_id=body.get("batch_id"),
+                        export_path=body.get("export_path"),
+                    )
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+
+                if path == "/api/v1/reeds/audit/recover":
+                    report = pipeline.recover_audit_writes()
+                    self._send_json(HTTPStatus.OK, report)
+                    return
+
+                if path == "/api/v1/reeds/replay":
+                    report = pipeline.replay_historical_query(
+                        query_id=body.get("query_id"),
+                        edition_id=body.get("edition_id"),
+                        version_num=body.get("version_num"),
+                        lot_code=body.get("lot_code"),
+                        sku_id=str(body.get("sku_id", "")),
+                        evaluated_at=body.get("evaluated_at"),
+                    )
+                    self._send_json(HTTPStatus.OK, report)
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error_code": "ERR_NOT_FOUND", "path": path})

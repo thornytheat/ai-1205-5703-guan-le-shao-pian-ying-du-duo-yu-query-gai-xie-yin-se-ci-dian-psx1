@@ -56,15 +56,38 @@ class SqliteAuditArchive:
                     created_at_utc TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
                     prev_hash TEXT NOT NULL,
-                    entry_hash TEXT NOT NULL
+                    entry_hash TEXT NOT NULL,
+                    idempotency_key TEXT
                 )
                 """
+            )
+            # Migrate databases created by earlier snapshots that lack the idempotency column.
+            existing_cols = {row["name"] for row in conn.execute("PRAGMA table_info(ledger_entries)")}
+            if "idempotency_key" not in existing_cols:
+                conn.execute("ALTER TABLE ledger_entries ADD COLUMN idempotency_key TEXT")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_idempotency "
+                "ON ledger_entries(idempotency_key) WHERE idempotency_key IS NOT NULL"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_ledger_edition ON ledger_entries(edition_id, seq_id)"
             )
         finally:
             conn.close()
+
+    @staticmethod
+    def _row_to_entry(row: Any) -> dict[str, Any]:
+        return {
+            "seq_id": int(row["seq_id"]),
+            "kind": str(row["kind"]),
+            "edition_id": str(row["edition_id"]),
+            "config_hash": str(row["config_hash"]),
+            "created_at_utc": str(row["created_at_utc"]),
+            "prev_hash": str(row["prev_hash"]),
+            "entry_hash": str(row["entry_hash"]),
+            "idempotency_key": str(row["idempotency_key"]) if row["idempotency_key"] is not None else None,
+            "payload": json.loads(str(row["payload_json"])),
+        }
 
     def append_entry(
         self,
@@ -73,36 +96,69 @@ class SqliteAuditArchive:
         edition_id: str,
         config_hash: str,
         payload: dict[str, Any],
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Atomically append one hash-chained record in a serialized IMMEDIATE transaction."""
-        now_iso = datetime.now(timezone.utc).isoformat()
+        """Atomically append one hash-chained record in a serialized IMMEDIATE transaction.
+
+        When ``idempotency_key`` is supplied, a redelivery after an interrupted write returns
+        the originally stored entry instead of appending a duplicate chain link.
+        """
+        kind_value = kind.value if isinstance(kind, LedgerEntryKind) else str(kind)
         conn = open_wal_connection(self._db_path)
         try:
+            if idempotency_key is not None:
+                existing = conn.execute(
+                    "SELECT * FROM ledger_entries WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if existing is not None:
+                    return self._row_to_entry(existing)
+
+            now_iso = datetime.now(timezone.utc).isoformat()
             conn.execute("BEGIN IMMEDIATE;")
+            if idempotency_key is not None:
+                existing = conn.execute(
+                    "SELECT * FROM ledger_entries WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if existing is not None:
+                    conn.execute("ROLLBACK;")
+                    return self._row_to_entry(existing)
             row = conn.execute(
                 "SELECT entry_hash FROM ledger_entries ORDER BY seq_id DESC LIMIT 1"
             ).fetchone()
             prev_hash = str(row["entry_hash"]) if row is not None else GENESIS_HASH
-            entry_hash = compute_entry_hash(prev_hash, kind.value, now_iso, payload)
+            entry_hash = compute_entry_hash(prev_hash, kind_value, now_iso, payload)
             payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False)
             cur = conn.execute(
                 """
                 INSERT INTO ledger_entries(
-                    kind, edition_id, config_hash, created_at_utc, payload_json, prev_hash, entry_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    kind, edition_id, config_hash, created_at_utc, payload_json, prev_hash, entry_hash,
+                    idempotency_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (kind.value, edition_id, config_hash, now_iso, payload_json, prev_hash, entry_hash),
+                (
+                    kind_value,
+                    edition_id,
+                    config_hash,
+                    now_iso,
+                    payload_json,
+                    prev_hash,
+                    entry_hash,
+                    idempotency_key,
+                ),
             )
             seq_id = int(cur.lastrowid)
             conn.execute("COMMIT;")
             return {
                 "seq_id": seq_id,
-                "kind": kind.value,
+                "kind": kind_value,
                 "edition_id": edition_id,
                 "config_hash": config_hash,
                 "created_at_utc": now_iso,
                 "prev_hash": prev_hash,
                 "entry_hash": entry_hash,
+                "idempotency_key": idempotency_key,
                 "payload": payload,
             }
         except Exception:
@@ -111,6 +167,25 @@ class SqliteAuditArchive:
         finally:
             conn.close()
 
+    def find_query_rewrite(self, query_id: str) -> dict[str, Any] | None:
+        """Find the most recent QUERY_REWRITE entry whose payload carries ``query_id``."""
+        conn = open_wal_connection(self._db_path)
+        try:
+            rows = conn.execute(
+                """
+                SELECT * FROM ledger_entries
+                WHERE kind = ? ORDER BY seq_id DESC LIMIT 500
+                """,
+                (LedgerEntryKind.QUERY_REWRITE.value,),
+            ).fetchall()
+        finally:
+            conn.close()
+        for row in rows:
+            payload = json.loads(str(row["payload_json"]))
+            if payload.get("query_id") == query_id:
+                return self._row_to_entry(row)
+        return None
+
     def list_entries(self, limit: int = 50, kind: LedgerEntryKind | None = None) -> list[dict[str, Any]]:
         """Fetch recent ledger entries in reverse chronological sequence."""
         conn = open_wal_connection(self._db_path)
@@ -118,7 +193,8 @@ class SqliteAuditArchive:
             if kind is not None:
                 rows = conn.execute(
                     """
-                    SELECT seq_id, kind, edition_id, config_hash, created_at_utc, payload_json, prev_hash, entry_hash
+                    SELECT seq_id, kind, edition_id, config_hash, created_at_utc, payload_json, prev_hash, entry_hash,
+                           idempotency_key
                     FROM ledger_entries WHERE kind = ? ORDER BY seq_id DESC LIMIT ?
                     """,
                     (kind.value, limit),
@@ -126,7 +202,8 @@ class SqliteAuditArchive:
             else:
                 rows = conn.execute(
                     """
-                    SELECT seq_id, kind, edition_id, config_hash, created_at_utc, payload_json, prev_hash, entry_hash
+                    SELECT seq_id, kind, edition_id, config_hash, created_at_utc, payload_json, prev_hash, entry_hash,
+                           idempotency_key
                     FROM ledger_entries ORDER BY seq_id DESC LIMIT ?
                     """,
                     (limit,),
@@ -140,6 +217,7 @@ class SqliteAuditArchive:
                     "created_at_utc": str(r["created_at_utc"]),
                     "prev_hash": str(r["prev_hash"]),
                     "entry_hash": str(r["entry_hash"]),
+                    "idempotency_key": str(r["idempotency_key"]) if r["idempotency_key"] is not None else None,
                     "payload": json.loads(str(r["payload_json"])),
                 }
                 for r in rows

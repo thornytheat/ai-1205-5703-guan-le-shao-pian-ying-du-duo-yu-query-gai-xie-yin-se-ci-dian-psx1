@@ -12,6 +12,10 @@ class LedgerEntryKind(str, Enum):
 
     QUERY_REWRITE = "QUERY_REWRITE"
     EDITION_TRANSITION = "EDITION_TRANSITION"
+    CALIBRATION_ADJUDICATION = "CALIBRATION_ADJUDICATION"
+    CALIBRATION_ACTIVATION = "CALIBRATION_ACTIVATION"
+    BATCH_RECEIPT = "BATCH_RECEIPT"
+    AUDIT_RECONCILIATION = "AUDIT_RECONCILIATION"
 
 
 @dataclass(frozen=True)
@@ -28,6 +32,12 @@ class RewriteLedgerRecord:
     is_ood: bool
     free_energy: float
     payload: dict[str, Any]
+    calibration_id: str = ""
+    calibration_hash: str = ""
+    calibration_source: str = ""
+    batch_id: str = ""
+    receipt_id: str = ""
+    evaluated_at_utc: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -40,6 +50,12 @@ class RewriteLedgerRecord:
             "lot_blocked": self.lot_blocked,
             "is_ood": self.is_ood,
             "free_energy": round(self.free_energy, 6),
+            "calibration_id": self.calibration_id,
+            "calibration_hash": self.calibration_hash,
+            "calibration_source": self.calibration_source,
+            "batch_id": self.batch_id,
+            "receipt_id": self.receipt_id,
+            "evaluated_at_utc": self.evaluated_at_utc,
             "payload": self.payload,
         }
 
@@ -54,6 +70,9 @@ class EditionTransitionEvent:
     config_hash: str
     invalidated_caches: dict[str, int]
     actor: str = "system"
+    intent_key: str = ""
+    recovered: bool = False
+    recovery_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,6 +82,9 @@ class EditionTransitionEvent:
             "config_hash": self.config_hash,
             "invalidated_caches": dict(self.invalidated_caches),
             "actor": self.actor,
+            "intent_key": self.intent_key,
+            "recovered": self.recovered,
+            "recovery_reason": self.recovery_reason,
         }
 
 
